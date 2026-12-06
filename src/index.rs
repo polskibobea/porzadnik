@@ -1,5 +1,8 @@
+mod categorization;
+
 use crate::activity::{Monitor, QUIET};
 use anyhow::{Context, Result, ensure};
+pub use categorization::{CategorizationPreview, MoveCandidate, MoveRule};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::{
     fs::{self, Metadata},
@@ -36,6 +39,7 @@ const BATCH: usize = 256;
 pub struct View {
     pub roots: Vec<String>,
     pub rules: Vec<(String, i64)>,
+    pub move_rules: Vec<MoveRule>,
     pub count: i64,
     pub total_bytes: i64,
 }
@@ -48,7 +52,7 @@ pub struct Preview {
     pub as_of: i64,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct File {
     pub path: String,
     pub root: String,
@@ -57,6 +61,20 @@ pub struct File {
     created: String,
     ext: String,
     file_id: Vec<u8>,
+}
+
+impl File {
+    fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            path: row.get(0)?,
+            root: row.get(1)?,
+            size: row.get(2)?,
+            modified: row.get(3)?,
+            created: row.get(4)?,
+            ext: row.get(5)?,
+            file_id: row.get(6)?,
+        })
+    }
 }
 
 #[derive(Default)]
@@ -120,6 +138,13 @@ impl Index {
              PRAGMA journal_mode = WAL;
              CREATE TABLE IF NOT EXISTS roots(path TEXT PRIMARY KEY);
              CREATE TABLE IF NOT EXISTS rules(ext TEXT PRIMARY KEY, days INTEGER NOT NULL CHECK(days BETWEEN 1 AND 36500));
+             CREATE TABLE IF NOT EXISTS move_rules(
+                 id INTEGER PRIMARY KEY,
+                 root TEXT NOT NULL REFERENCES roots(path) ON DELETE CASCADE,
+                 ext TEXT NOT NULL,
+                 destination TEXT NOT NULL,
+                 UNIQUE(root, ext)
+             );
              CREATE TABLE IF NOT EXISTS files(
                  path TEXT PRIMARY KEY, root TEXT NOT NULL REFERENCES roots(path) ON DELETE CASCADE,
                  size INTEGER NOT NULL, modified INTEGER NOT NULL, created TEXT NOT NULL,
@@ -161,25 +186,14 @@ impl Index {
             rules: rules
                 .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
                 .collect::<rusqlite::Result<_>>()?,
+            move_rules: self.move_rules()?,
             count,
             total_bytes,
         })
     }
 
     pub fn add_root(&self, path: &Path) -> Result<()> {
-        ensure!(
-            plain(&fs::symlink_metadata(path)?) && path.is_dir(),
-            "Wybierz zwykły katalog lokalny."
-        );
-        let path = path.canonicalize()?;
-        let path = path
-            .to_str()
-            .context("Ścieżka zawiera nieobsługiwane znaki.")?;
-        ensure!(
-            path.strip_prefix(r"\\?\")
-                .is_some_and(|path| path.as_bytes().get(1) == Some(&b':')),
-            "Wybierz katalog na lokalnym dysku z literą."
-        );
+        let path = local_directory(path)?;
         let data_dir = self
             .data_dir
             .to_str()
@@ -189,7 +203,7 @@ impl Index {
             "Katalog bazy danych nie może być skanowany."
         );
         self.db
-            .execute("INSERT OR IGNORE INTO roots VALUES (?1)", [path])?;
+            .execute("INSERT OR IGNORE INTO roots VALUES (?1)", [&path])?;
         Ok(())
     }
 
@@ -481,17 +495,7 @@ impl Index {
         let files = statement
             .query_map(
                 params![as_of, DAY, PAGE, page.saturating_mul(PAGE)],
-                |row| {
-                    Ok(File {
-                        path: row.get(0)?,
-                        root: row.get(1)?,
-                        size: row.get(2)?,
-                        modified: row.get(3)?,
-                        created: row.get(4)?,
-                        ext: row.get(5)?,
-                        file_id: row.get(6)?,
-                    })
-                },
+                File::from_row,
             )?
             .collect::<rusqlite::Result<_>>()?;
         Ok(Preview {
@@ -576,14 +580,7 @@ impl Index {
         checked_dir(&saved.root)?;
         let (current, handle) = inspect_with_access(&saved.root, path, DELETE)?
             .context("Ścieżka nie wskazuje na zwykły plik w katalogu.")?;
-        ensure!(
-            current.file_id == saved.file_id
-                && current.modified == saved.modified
-                && current.created == saved.created
-                && current.size == saved.size
-                && current.ext == saved.ext,
-            "Plik zmienił się od podglądu."
-        );
+        ensure!(current == *saved, "Plik zmienił się od podglądu.");
         ensure!(
             current.modified <= timestamp(SystemTime::now())? - days * DAY,
             "Plik nie spełnia aktualnej reguły wieku."
@@ -601,6 +598,12 @@ fn inspect(root: &str, path: &Path) -> Result<Option<(File, fs::File)>> {
 }
 
 fn validate_rule(ext: &str, days: i64) -> Result<String> {
+    let ext = normalize_extension(ext)?;
+    ensure!((1..=36500).contains(&days), "Podaj od 1 do 36500 dni.");
+    Ok(ext)
+}
+
+fn normalize_extension(ext: &str) -> Result<String> {
     let ext = ext.trim();
     let ext = ext.strip_prefix('.').unwrap_or(ext).to_lowercase();
     ensure!(
@@ -611,7 +614,6 @@ fn validate_rule(ext: &str, days: i64) -> Result<String> {
                 .any(|character| character.is_whitespace() || character.is_control()),
         "Wpisz pojedyncze rozszerzenie, np. log."
     );
-    ensure!((1..=36500).contains(&days), "Podaj od 1 do 36500 dni.");
     Ok(ext)
 }
 
@@ -789,6 +791,24 @@ fn checked_dir(root: &str) -> Result<()> {
         "Katalog jest niedostępny lub zmienił położenie."
     );
     Ok(())
+}
+
+fn local_directory(path: &Path) -> Result<String> {
+    let metadata = fs::symlink_metadata(path)?;
+    ensure!(
+        metadata.is_dir() && plain(&metadata),
+        "Wybierz zwykły katalog lokalny."
+    );
+    let path = path.canonicalize()?;
+    let path = path
+        .to_str()
+        .context("Ścieżka zawiera nieobsługiwane znaki.")?;
+    ensure!(
+        path.strip_prefix(r"\\?\")
+            .is_some_and(|path| path.as_bytes().get(1) == Some(&b':')),
+        "Wybierz katalog na lokalnym dysku z literą."
+    );
+    Ok(path.to_owned())
 }
 
 fn plain(metadata: &Metadata) -> bool {

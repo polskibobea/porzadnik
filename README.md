@@ -1,6 +1,6 @@
 # Porządnik
 
-Okienkowy program w Rust dla Windows. SQLite zapisuje listę katalogów, reguły oraz indeks plików ze ścieżkami, rozmiarami w bajtach i datami modyfikacji. Baza znajduje się w `%LOCALAPPDATA%\Porzadnik\porzadnik.sqlite3`.
+Okienkowy program w Rust dla Windows. SQLite zapisuje listę katalogów, reguły przechowywania i kategoryzowania oraz indeks plików ze ścieżkami, rozmiarami w bajtach i datami modyfikacji. Baza znajduje się w `%LOCALAPPDATA%\Porzadnik\porzadnik.sqlite3`.
 
 ## Użycie
 
@@ -19,6 +19,13 @@ Jeśli podczas skanowania katalog stanie się niedostępny, jego pliki znikną z
 
 Obserwacja ETW wymaga lokalnych ścieżek z literą dysku i uprawnień do śledzenia Windows. Jeśli Windows odmówi dostępu, uruchom program z konta z odpowiednimi uprawnieniami, np. jako administrator. Przy starcie sesji aplikacja sprawdza odbiór zdarzenia odczytu. Przerwanie sesji lub zgłoszona utrata zdarzeń zatrzymuje skan. ETW działa w trakcie skanowania i przenoszenia do Kosza. Odczyty sprzed rozpoczęcia obserwacji, operacje przypisane do innej ścieżki tego samego pliku i jeszcze niedostarczone zdarzenia mogą być niewidoczne.
 
+## Kategoryzowanie plików
+
+1. Dodaj folder źródłowy w widoku **Katalogi**.
+2. Wybierz **Reguły → Kategoryzowanie** i zapisz folder źródłowy, rozszerzenie i folder docelowy. Na przykład wybierz `Pobrane`, wpisz `.pdf` i wskaż istniejący folder `Dokumenty\PDF` na tym samym woluminie.
+3. Kliknij **Skanuj katalogi**, a następnie otwórz widok **Kategoryzowanie**. Podgląd obejmuje pliki leżące bezpośrednio w folderze źródłowym i pokazuje pełną ścieżkę docelową każdego pliku.
+4. Zaznacz pliki i potwierdź **Przenieś pliki**. Program ponownie sprawdza ich aktywność przez ETW, zachowuje nazwy i pomija zajęte pliki oraz kolizje nazw. Powody pominięcia znajdziesz w **Szczegóły** na pasku stanu.
+
 ## Budowanie i testy
 
 ```powershell
@@ -28,7 +35,7 @@ New-Item -ItemType Directory -Force dist | Out-Null
 Copy-Item target/release/porzadnik.exe dist/porzadnik.exe
 ```
 
-Testy integracyjne uruchom z odpowiednimi uprawnieniami i na lokalnym dysku z działającym Koszem. Drugi test przenosi do Kosza wyłącznie utworzony przez siebie plik i sprawdza jego odzyskanie.
+Testy integracyjne uruchom z uprawnieniami do obserwacji ETW i na lokalnym dysku z działającym Koszem. Test sprzątania przenosi do Kosza plik tymczasowy i sprawdza jego odzyskanie.
 
 ```powershell
 cargo test --locked -- --ignored --nocapture --test-threads=1

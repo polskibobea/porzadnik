@@ -1,7 +1,11 @@
+mod categorization;
 mod theme;
 
-use crate::index::{File, Index, PAGE, Preview, View, display_path};
+use crate::index::{
+    CategorizationPreview, File, Index, MoveCandidate, PAGE, Preview, View, display_path,
+};
 use anyhow::Result;
+use categorization::Categorization;
 use eframe::egui::{self, Align, Layout, Margin, RichText, Ui};
 use std::{
     collections::BTreeMap,
@@ -22,13 +26,15 @@ enum Section {
     Folders,
     Rules,
     Cleanup,
+    Categorization,
 }
 
 impl Section {
-    const ITEMS: [(Self, &'static str, Icon); 3] = [
+    const ITEMS: [(Self, &'static str, Icon); 4] = [
         (Self::Folders, "Katalogi", Icon::Folder),
         (Self::Rules, "Reguły", Icon::Rules),
         (Self::Cleanup, "Sprzątanie", Icon::Trash),
+        (Self::Categorization, "Kategoryzowanie", Icon::Folder),
     ];
 }
 
@@ -41,12 +47,21 @@ enum Command {
         days: i64,
     },
     RemoveRule(String),
+    SaveMoveRule {
+        id: Option<i64>,
+        root: String,
+        extension: String,
+        destination: PathBuf,
+    },
+    RemoveMoveRule(i64),
     Scan,
     Preview {
         page: usize,
         as_of: Option<i64>,
     },
     Recycle(Vec<File>, usize),
+    CategorizationPreview(usize),
+    Categorize(Vec<MoveCandidate>, usize),
 }
 
 enum Event {
@@ -61,6 +76,8 @@ struct Reply {
     preview: Option<Preview>,
     message: Option<String>,
     rule_edit_completed: bool,
+    categorization_preview: Option<CategorizationPreview>,
+    move_rule_saved: bool,
 }
 
 fn perform(
@@ -96,6 +113,20 @@ fn perform(
             index.remove_rule(&ext)?;
             reply.message = Some("Usunięto regułę.".into());
         }
+        Command::SaveMoveRule {
+            id,
+            root,
+            extension,
+            destination,
+        } => {
+            index.save_move_rule(id, &root, &extension, &destination)?;
+            reply.move_rule_saved = true;
+            reply.message = Some("Zapisano regułę kategoryzowania.".into());
+        }
+        Command::RemoveMoveRule(id) => {
+            index.remove_move_rule(id)?;
+            reply.message = Some("Usunięto regułę kategoryzowania.".into());
+        }
         Command::Scan => reply.message = Some(index.scan(progress, cancelled)?),
         Command::Preview { page, as_of } => {
             reply.preview = Some(match as_of {
@@ -112,6 +143,14 @@ fn perform(
             }
             reply.preview = Some(preview);
         }
+        Command::CategorizationPreview(page) => {
+            reply.categorization_preview = Some(index.categorization_preview(page)?);
+            return Ok(reply);
+        }
+        Command::Categorize(selected, page) => {
+            reply.message = Some(index.categorize(selected, progress, cancelled)?);
+            reply.categorization_preview = Some(index.categorization_preview(page)?);
+        }
     }
     reply.view = Some(index.view()?);
     Ok(reply)
@@ -123,6 +162,8 @@ pub struct Window {
     view: View,
     preview: Option<Preview>,
     selection: BTreeMap<String, File>,
+    categorization: Categorization,
+    show_move_rules: bool,
     section: Section,
     ext: String,
     editing_ext: Option<String>,
@@ -180,6 +221,8 @@ impl Window {
             view: View::default(),
             preview: None,
             selection: BTreeMap::new(),
+            categorization: Categorization::default(),
+            show_move_rules: false,
             section: Section::Folders,
             ext: String::new(),
             editing_ext: None,
@@ -195,8 +238,12 @@ impl Window {
     }
 
     fn send(&mut self, command: Command) {
-        if !matches!(command, Command::Preview { .. }) {
+        if !matches!(
+            command,
+            Command::Preview { .. } | Command::CategorizationPreview(_)
+        ) {
             self.selection.clear();
+            self.categorization.invalidate_preview();
         }
         self.cancelled.store(false, Ordering::Relaxed);
         self.failed = false;
@@ -222,6 +269,7 @@ impl Window {
                 self.view = view;
                 self.preview = None;
                 self.selection.clear();
+                self.categorization.invalidate_preview();
             }
             Event::Finished(result) => {
                 self.busy = false;
@@ -230,6 +278,7 @@ impl Window {
                         self.db_ready = true;
                         if let Some(view) = reply.view {
                             self.view = view;
+                            self.preview = None;
                         }
                         if reply.rule_edit_completed
                             || self.editing_ext.as_ref().is_some_and(|ext| {
@@ -238,7 +287,14 @@ impl Window {
                         {
                             self.finish_rule_edit();
                         }
-                        self.preview = reply.preview;
+                        if let Some(preview) = reply.preview {
+                            self.preview = Some(preview);
+                        }
+                        self.categorization.receive(
+                            reply.categorization_preview,
+                            reply.move_rule_saved,
+                            &self.view,
+                        );
                         self.status = reply.message.unwrap_or_default();
                         self.failed = false;
                     }
@@ -298,6 +354,13 @@ impl Window {
                                 page: 0,
                                 as_of: None,
                             });
+                        }
+                        if section == Section::Categorization
+                            && !self.categorization.has_preview()
+                            && self.db_ready
+                            && !self.busy
+                        {
+                            self.send(Command::CategorizationPreview(0));
                         }
                     }
                 }
@@ -380,6 +443,17 @@ impl Window {
     }
 
     fn rules(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.show_move_rules, false, "Przechowywanie");
+            ui.selectable_value(&mut self.show_move_rules, true, "Kategoryzowanie");
+        });
+        ui.add_space(12.0);
+        if self.show_move_rules {
+            if let Some(command) = self.categorization.rules(ui, &self.view) {
+                self.send(command);
+            }
+            return;
+        }
         heading(
             ui,
             "Reguły",
@@ -756,7 +830,8 @@ impl Window {
             .frame(theme::strip(PAPER, Margin::same(0)))
             .show(ctx, |ui| {
                 ui.add_enabled_ui(self.db_ready && !self.busy, |ui| {
-                    let fixed_toolbar = self.section == Section::Cleanup && self.preview.is_some();
+                    let fixed_toolbar = self.section == Section::Cleanup && self.preview.is_some()
+                        || self.section == Section::Categorization;
                     let section_id = self.section as u8;
                     let mut content = |ui: &mut Ui| {
                         egui::Frame::new()
@@ -765,6 +840,11 @@ impl Window {
                                 Section::Folders => self.folders(ui),
                                 Section::Rules => self.rules(ui),
                                 Section::Cleanup => self.cleanup(ui),
+                                Section::Categorization => {
+                                    if let Some(command) = self.categorization.draw(ui) {
+                                        self.send(command);
+                                    }
+                                }
                             });
                     };
                     if fixed_toolbar {
@@ -778,6 +858,9 @@ impl Window {
                 });
             });
         self.confirm(ctx);
+        if let Some(command) = self.categorization.confirm(ctx) {
+            self.send(command);
+        }
     }
 }
 
@@ -1036,6 +1119,51 @@ mod tests {
         let summary = format!("Zaznaczono {} · {} B", PAGE + 1, PAGE + 1);
         assert!(label_rect(&confirmation, &summary).max.y < 560.0);
         drop(window);
+        Ok(())
+    }
+
+    #[test]
+    fn categorization_shows_destination_and_asks_before_moving() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let data = temp.path().join("db");
+        let source = temp.path().join("source");
+        let target = temp.path().join("target");
+        fs::create_dir(&source)?;
+        fs::create_dir(&target)?;
+        let index = Index::open(data.clone())?;
+        index.add_root(&source)?;
+        let root = index.view()?.roots.remove(0);
+        index.save_move_rule(None, &root, "pdf", &target)?;
+        drop(index);
+        let db = Connection::open(data.join("porzadnik.sqlite3"))?;
+        db.execute(
+            "INSERT INTO files(path, root, size, modified, created, ext, scan, file_id)
+             VALUES (?1, ?2, 1, 0, '0', 'pdf', 1, X'01')",
+            params![format!("{root}\\report.pdf"), root],
+        )?;
+        drop(db);
+
+        let ctx = egui::Context::default();
+        let mut window = Window::new(ctx.clone(), data);
+        receive_reply(&mut window)?;
+        let folders = render(&mut window, &ctx, vec![]);
+        click(&mut window, &ctx, &folders, "Kategoryzowanie");
+        receive_reply(&mut window)?;
+        let preview = render(&mut window, &ctx, vec![]);
+        let destination = target.canonicalize()?.join("report.pdf");
+        let label = format!("Do {}", display_path(destination.to_str().unwrap()));
+        assert!(label_rect(&preview, &label).max.x < 790.0);
+        click(&mut window, &ctx, &preview, "Zaznacz stronę");
+        let preview = render(&mut window, &ctx, vec![]);
+        click(&mut window, &ctx, &preview, "Przenieś pliki…");
+        let confirmation = render(&mut window, &ctx, vec![]);
+        assert!(
+            label_rect(&confirmation, "Przenieść zaznaczone pliki?")
+                .max
+                .y
+                < 560.0
+        );
+        assert!(!window.busy);
         Ok(())
     }
 }
