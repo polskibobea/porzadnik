@@ -9,9 +9,13 @@ Okienkowy program w Rust dla Windows. SQLite zapisuje listę katalogów, reguły
 3. Kliknij **Skanuj katalogi**. Program obserwuje aktywność przez Windows ETW. Plik zostaje zapisany najwcześniej po 10 sekundach od ostatniej zaobserwowanej aktywności, z dodatkowym marginesem na dostarczenie zdarzeń. Pliki, które pozostają zajęte, można ponownie sprawdzić w kolejnym skanie.
 4. Otwórz widok **Sprzątanie**, zaznacz pliki i potwierdź przeniesienie do Kosza. Zaznaczenie pozostaje aktywne po zmianie strony, a podgląd pokazuje łączny rozmiar wybranych plików. Program przed operacją ponownie sprawdza aktualny stan, regułę i aktywność.
 
+Kliknij **Odśwież podgląd**, aby uwzględnić pliki, które od otwarcia listy osiągnęły wiek wymagany przez regułę. Wszystkie strony podglądu używają tego samego czasu odniesienia. Odświeżenie czyści bieżące zaznaczenie.
+
 Przed przekazaniem pliku do Kosza Porządnik przenosi go przez otwarty uchwyt do podkatalogu `.porzadnik-…` w katalogu źródłowym. Oryginalna nazwa pliku jest zachowana. Po przywróceniu z Kosza przenieś plik z tego podkatalogu o jeden poziom wyżej. Jeśli Windows podczas przywracania zgłosi brak podkatalogu, utwórz go według ścieżki pokazanej we właściwościach pliku w Koszu. Po przerwaniu działania programu plik może pozostać w tym podkatalogu. W razie błędu przenoszenia program próbuje przywrócić plik na pierwotną ścieżkę bez nadpisywania pliku, który już się tam znajduje.
 
 Po aktualizacji uruchom skan przed sprzątaniem. Wpisy ze starszej wersji pozostają w bazie, a w podglądzie pojawią się po potwierdzeniu identyfikatora pliku w nowym skanie. Gdy skan zostanie anulowany lub sesja ETW zgłosi problem przed zapisaniem wyników, baza zachowuje poprzedni indeks. Raport skanu pokazuje przykładowe powody pominięcia plików.
+
+Jeśli podczas skanowania katalog stanie się niedostępny, jego pliki znikną z podglądu sprzątania do czasu ponownej weryfikacji. Wyniki skanowania pozostałych katalogów zostaną zapisane.
 
 Obserwacja ETW wymaga lokalnych ścieżek z literą dysku i uprawnień do śledzenia Windows. Jeśli Windows odmówi dostępu, uruchom program z konta z odpowiednimi uprawnieniami, np. jako administrator. Przy starcie sesji aplikacja sprawdza odbiór zdarzenia odczytu. Przerwanie sesji lub zgłoszona utrata zdarzeń zatrzymuje skan. ETW działa w trakcie skanowania i przenoszenia do Kosza. Odczyty sprzed rozpoczęcia obserwacji, operacje przypisane do innej ścieżki tego samego pliku i jeszcze niedostarczone zdarzenia mogą być niewidoczne.
 
