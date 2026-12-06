@@ -1,25 +1,51 @@
+mod theme;
+
 use crate::index::{File, Index, PAGE, Preview, View, display_path};
 use anyhow::Result;
-use eframe::egui;
+use eframe::egui::{self, Align, Layout, Margin, RichText, Ui};
 use std::{
-    collections::HashSet,
-    path::PathBuf,
+    collections::BTreeMap,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, Sender},
     },
     thread,
-    time::Duration,
 };
+use theme::{
+    BLUE, BLUE_WASH, DANGER, Icon, PAPER, SIDEBAR, SURFACE, accent, card, emphasis, muted,
+};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Section {
+    Folders,
+    Rules,
+    Cleanup,
+}
+
+impl Section {
+    const ITEMS: [(Self, &'static str, Icon); 3] = [
+        (Self::Folders, "Katalogi", Icon::Folder),
+        (Self::Rules, "Reguły", Icon::Rules),
+        (Self::Cleanup, "Sprzątanie", Icon::Trash),
+    ];
+}
 
 enum Command {
     AddRoot(PathBuf),
     RemoveRoot(String),
-    SetRule(String, i64),
+    SetRule {
+        original: Option<String>,
+        ext: String,
+        days: i64,
+    },
     RemoveRule(String),
     Scan,
-    Preview(usize),
+    Preview {
+        page: usize,
+        as_of: Option<i64>,
+    },
     Recycle(Vec<File>, usize),
 }
 
@@ -34,6 +60,7 @@ struct Reply {
     view: Option<View>,
     preview: Option<Preview>,
     message: Option<String>,
+    rule_edit_completed: bool,
 }
 
 fn perform(
@@ -44,20 +71,44 @@ fn perform(
 ) -> Result<Reply> {
     let mut reply = Reply::default();
     match command {
-        Command::AddRoot(path) => index.add_root(&path)?,
-        Command::RemoveRoot(path) => index.remove_root(&path)?,
-        Command::SetRule(ext, days) => index.set_rule(&ext, days)?,
-        Command::RemoveRule(ext) => index.remove_rule(&ext)?,
+        Command::AddRoot(path) => {
+            index.add_root(&path)?;
+            reply.message = Some("Zapisano katalog.".into());
+        }
+        Command::RemoveRoot(path) => {
+            index.remove_root(&path)?;
+            reply.message = Some("Usunięto katalog z indeksu.".into());
+        }
+        Command::SetRule {
+            original,
+            ext,
+            days,
+        } => {
+            if let Some(original) = original {
+                index.edit_rule(&original, &ext, days)?;
+                reply.rule_edit_completed = true;
+            } else {
+                index.set_rule(&ext, days)?;
+            }
+            reply.message = Some("Zapisano regułę.".into());
+        }
+        Command::RemoveRule(ext) => {
+            index.remove_rule(&ext)?;
+            reply.message = Some("Usunięto regułę.".into());
+        }
         Command::Scan => reply.message = Some(index.scan(progress, cancelled)?),
-        Command::Preview(page) => {
-            reply.preview = Some(index.preview(page)?);
+        Command::Preview { page, as_of } => {
+            reply.preview = Some(match as_of {
+                Some(as_of) => index.preview_at(page, as_of)?,
+                None => index.preview(page)?,
+            });
             return Ok(reply);
         }
         Command::Recycle(files, page) => {
             reply.message = Some(index.recycle(files, progress, cancelled)?);
             let mut preview = index.preview(page)?;
             if preview.files.is_empty() && page > 0 {
-                preview = index.preview(0)?;
+                preview = index.preview_at(0, preview.as_of)?;
             }
             reply.preview = Some(preview);
         }
@@ -71,8 +122,10 @@ pub struct Window {
     events: Receiver<Event>,
     view: View,
     preview: Option<Preview>,
-    selection: HashSet<String>,
+    selection: BTreeMap<String, File>,
+    section: Section,
     ext: String,
+    editing_ext: Option<String>,
     days: String,
     busy: bool,
     db_ready: bool,
@@ -85,6 +138,7 @@ pub struct Window {
 
 impl Window {
     pub fn new(ctx: egui::Context, data_dir: PathBuf) -> Self {
+        theme::apply(&ctx);
         let (commands, inbox) = mpsc::channel();
         let (outbox, events) = mpsc::channel();
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -125,8 +179,10 @@ impl Window {
             events,
             view: View::default(),
             preview: None,
-            selection: HashSet::new(),
+            selection: BTreeMap::new(),
+            section: Section::Folders,
             ext: String::new(),
+            editing_ext: None,
             days: "7".into(),
             busy: true,
             db_ready: false,
@@ -139,6 +195,9 @@ impl Window {
     }
 
     fn send(&mut self, command: Command) {
+        if !matches!(command, Command::Preview { .. }) {
+            self.selection.clear();
+        }
         self.cancelled.store(false, Ordering::Relaxed);
         self.failed = false;
         self.status = "Przetwarzanie…".into();
@@ -152,183 +211,433 @@ impl Window {
 
     fn receive(&mut self) {
         while let Ok(event) = self.events.try_recv() {
-            match event {
-                Event::Progress(message) => self.status = message,
-                Event::Updated(view) => {
-                    self.view = view;
-                    self.preview = None;
-                    self.selection.clear();
-                }
-                Event::Finished(result) => {
-                    self.busy = false;
-                    match result {
-                        Ok(reply) => {
-                            self.db_ready = true;
-                            if let Some(view) = reply.view {
-                                self.view = view;
-                            }
-                            self.preview = reply.preview;
-                            self.selection.clear();
-                            self.status = reply.message.unwrap_or_default();
-                            self.failed = false;
-                        }
-                        Err(error) => {
-                            self.status = format!("{error:#}");
-                            self.failed = true;
-                        }
-                    }
-                }
-            }
+            self.receive_event(event);
         }
     }
 
-    fn configure(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Katalogi");
-        if ui.button("Dodaj katalog…").clicked()
-            && let Some(path) = rfd::FileDialog::new().pick_folder()
-        {
-            self.send(Command::AddRoot(path));
-        }
-        let mut to_remove = None;
-        egui::ScrollArea::vertical()
-            .id_salt("roots")
-            .max_height(122.0)
-            .show(ui, |ui| {
-                for root in &self.view.roots {
-                    ui.horizontal(|ui| {
-                        if ui.small_button("Usuń z listy").clicked() {
-                            to_remove = Some(root.clone());
+    fn receive_event(&mut self, event: Event) {
+        match event {
+            Event::Progress(message) => self.status = message,
+            Event::Updated(view) => {
+                self.view = view;
+                self.preview = None;
+                self.selection.clear();
+            }
+            Event::Finished(result) => {
+                self.busy = false;
+                match result {
+                    Ok(reply) => {
+                        self.db_ready = true;
+                        if let Some(view) = reply.view {
+                            self.view = view;
                         }
-                        ui.label(display_path(root));
-                    });
-                }
-            });
-        if let Some(root) = to_remove {
-            self.send(Command::RemoveRoot(root));
-        }
-
-        ui.separator();
-        ui.heading("Czas przechowywania");
-        ui.horizontal(|ui| {
-            ui.label("Rozszerzenie");
-            ui.add(
-                egui::TextEdit::singleline(&mut self.ext)
-                    .desired_width(95.0)
-                    .hint_text("np. log"),
-            );
-            ui.label("Dni");
-            ui.add(egui::TextEdit::singleline(&mut self.days).desired_width(56.0));
-            if ui.button("Zapisz regułę").clicked() {
-                match self.days.trim().parse() {
-                    Ok(days) => self.send(Command::SetRule(self.ext.clone(), days)),
-                    Err(_) => {
-                        self.status = "Podaj liczbę dni.".into();
+                        if reply.rule_edit_completed
+                            || self.editing_ext.as_ref().is_some_and(|ext| {
+                                !self.view.rules.iter().any(|(rule, _)| rule == ext)
+                            })
+                        {
+                            self.finish_rule_edit();
+                        }
+                        self.preview = reply.preview;
+                        self.status = reply.message.unwrap_or_default();
+                        self.failed = false;
+                    }
+                    Err(error) => {
+                        self.status = format!("{error:#}");
                         self.failed = true;
                     }
                 }
             }
-        });
-
-        let mut to_remove = None;
-        egui::ScrollArea::vertical()
-            .id_salt("rules")
-            .max_height(122.0)
-            .show(ui, |ui| {
-                for (ext, days) in &self.view.rules {
-                    ui.horizontal(|ui| {
-                        if ui.small_button("Edytuj").clicked() {
-                            self.ext = ext.clone();
-                            self.days = days.to_string();
-                        }
-                        if ui.small_button("Usuń").clicked() {
-                            to_remove = Some(ext.clone());
-                        }
-                        ui.label(format!(".{ext} · {days} dni"));
-                    });
-                }
-            });
-        if let Some(ext) = to_remove {
-            self.send(Command::RemoveRule(ext));
         }
     }
 
-    fn cleanup(&mut self, ui: &mut egui::Ui) {
-        ui.separator();
-        ui.horizontal(|ui| {
-            if ui
-                .add_enabled(
-                    !self.view.roots.is_empty(),
-                    egui::Button::new("Skanuj katalogi"),
-                )
-                .clicked()
-            {
-                self.send(Command::Scan);
-            }
-            if ui.button("Podgląd sprzątania").clicked() {
-                self.send(Command::Preview(0));
-            }
-            ui.label(format!(
-                "Indeks · {} plików · {}",
-                self.view.count,
-                size(self.view.total_bytes)
-            ));
-        });
-
-        let Some(preview) = &self.preview else { return };
-        let page = preview.page;
-        let has_next = (page + 1) * PAGE < preview.count as usize;
-        let mut command = None;
-        ui.label(format!(
-            "Kandydaci · {} plików · {}",
-            preview.count,
-            size(preview.bytes)
-        ));
-        ui.horizontal(|ui| {
-            if ui
-                .add_enabled(page > 0, egui::Button::new("Poprzednia"))
-                .clicked()
-            {
-                command = Some(Command::Preview(page - 1));
-            }
-            ui.label(format!("Strona {}", page + 1));
-            if ui
-                .add_enabled(has_next, egui::Button::new("Następna"))
-                .clicked()
-            {
-                command = Some(Command::Preview(page + 1));
-            }
-            if ui
-                .add_enabled(
-                    !self.selection.is_empty(),
-                    egui::Button::new("Przenieś zaznaczone do Kosza…"),
-                )
-                .clicked()
-            {
-                self.confirming = true;
-            }
-        });
-        egui::ScrollArea::vertical()
-            .id_salt("preview")
-            .show(ui, |ui| {
-                for file in &preview.files {
-                    let mut selected = self.selection.contains(&file.path);
-                    if ui
-                        .checkbox(
-                            &mut selected,
-                            format!("{} · {}", display_path(&file.path), size(file.size)),
+    fn header(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::top("header")
+            .frame(theme::strip(SURFACE, Margin::symmetric(20, 10)))
+            .show(ctx, |ui| {
+                egui::Sides::new().height(38.0).show(
+                    ui,
+                    |ui| {
+                        theme::icon_tile(ui, Icon::Folder, 38.0, BLUE, egui::Color32::WHITE);
+                        ui.add_space(3.0);
+                        ui.label(emphasis("Porządnik").size(21.0));
+                    },
+                    |ui| {
+                        if accent(
+                            ui,
+                            "Skanuj katalogi",
+                            self.db_ready && !self.busy && !self.view.roots.is_empty(),
+                            false,
                         )
-                        .changed()
+                        .clicked()
+                        {
+                            self.send(Command::Scan);
+                        }
+                    },
+                );
+            });
+    }
+
+    fn sidebar(&mut self, ctx: &egui::Context) {
+        egui::SidePanel::left("sidebar")
+            .exact_width(208.0)
+            .resizable(false)
+            .frame(theme::strip(SIDEBAR, Margin::symmetric(12, 24)))
+            .show(ctx, |ui| {
+                for (section, label, icon) in Section::ITEMS {
+                    if theme::navigation(ui, label, icon, self.section == section).clicked()
+                        && section != self.section
                     {
-                        if selected {
-                            self.selection.insert(file.path.clone());
-                        } else {
-                            self.selection.remove(&file.path);
+                        self.section = section;
+                        if section == Section::Cleanup
+                            && self.preview.is_none()
+                            && self.db_ready
+                            && !self.busy
+                        {
+                            self.send(Command::Preview {
+                                page: 0,
+                                as_of: None,
+                            });
                         }
                     }
                 }
             });
-        if let Some(command) = command {
-            self.send(command);
+    }
+
+    fn folders(&mut self, ui: &mut Ui) {
+        let has_folders = !self.view.roots.is_empty();
+        let (_, add_from_header) = egui::Sides::new().shrink_left().height(56.0).show(
+            ui,
+            |ui| {
+                heading(
+                    ui,
+                    "Katalogi",
+                    "Wybierz miejsca, które Porządnik ma skanować.",
+                );
+            },
+            |ui| has_folders && accent(ui, "Dodaj katalog…", true, false).clicked(),
+        );
+        ui.add_space(18.0);
+        metrics(
+            ui,
+            [
+                ("Katalogi", self.view.roots.len().to_string()),
+                ("Pliki w indeksie", self.view.count.to_string()),
+                ("Rozmiar plików", size(self.view.total_bytes)),
+            ],
+        );
+        ui.add_space(18.0);
+
+        let mut remove = None;
+        let mut add_from_empty = false;
+        if has_folders {
+            ui.label(emphasis("Katalogi do skanowania").size(16.0));
+            group(ui, |ui| {
+                for (position, root) in self.view.roots.iter().enumerate() {
+                    row(ui, position > 0, |ui| {
+                        egui::Sides::new().shrink_left().height(40.0).show(
+                            ui,
+                            |ui| {
+                                let path = display_path(root);
+                                ui.horizontal(|ui| {
+                                    theme::icon_tile(ui, Icon::Folder, 34.0, BLUE_WASH, BLUE);
+                                    file_label(ui, path);
+                                });
+                            },
+                            |ui| {
+                                if ui.button("Usuń z listy").clicked() {
+                                    remove = Some(root.clone());
+                                }
+                            },
+                        );
+                    });
+                }
+            });
+        } else {
+            empty_state(
+                ui,
+                Icon::Folder,
+                "Dodaj pierwszy katalog",
+                "Porządnik skanuje pliki bezpośrednio w dodanych katalogach.",
+                |ui| add_from_empty = accent(ui, "Dodaj katalog…", true, false).clicked(),
+            );
+        }
+
+        if let Some(root) = remove {
+            self.send(Command::RemoveRoot(root));
+        }
+        if (add_from_header || add_from_empty)
+            && let Some(root) = rfd::FileDialog::new().pick_folder()
+        {
+            self.send(Command::AddRoot(root));
+        }
+    }
+
+    fn finish_rule_edit(&mut self) {
+        self.editing_ext = None;
+        self.ext.clear();
+        self.days = "7".into();
+    }
+
+    fn rules(&mut self, ui: &mut Ui) {
+        heading(
+            ui,
+            "Reguły",
+            "Ustal czas przechowywania plików dla każdego rozszerzenia.",
+        );
+        ui.add_space(18.0);
+
+        let extension_field = ui.make_persistent_id("rule-extension");
+        let mut save = false;
+        let mut cancel = false;
+        card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(emphasis("Dodaj lub edytuj regułę").size(16.0));
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 14.0;
+                ui.vertical(|ui| {
+                    ui.label("Rozszerzenie");
+                    let input = ui.add(
+                        egui::TextEdit::singleline(&mut self.ext)
+                            .id(extension_field)
+                            .desired_width(138.0)
+                            .margin(Margin::symmetric(8, 7))
+                            .hint_text("np. log"),
+                    );
+                    save |=
+                        input.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                });
+                ui.vertical(|ui| {
+                    ui.label("Liczba dni");
+                    let input = ui.add(
+                        egui::TextEdit::singleline(&mut self.days)
+                            .desired_width(84.0)
+                            .margin(Margin::symmetric(8, 7)),
+                    );
+                    save |=
+                        input.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                });
+                ui.with_layout(Layout::right_to_left(Align::BOTTOM), |ui| {
+                    if self.editing_ext.is_some() {
+                        save |= accent(ui, "Zapisz zmiany", true, false).clicked();
+                        cancel = ui.button("Anuluj edycję").clicked();
+                    } else {
+                        save |= accent(ui, "Zapisz regułę", true, false).clicked();
+                    }
+                });
+            });
+        });
+        if cancel {
+            self.finish_rule_edit();
+        } else if save {
+            match self.days.trim().parse() {
+                Ok(days) => self.send(Command::SetRule {
+                    original: self.editing_ext.clone(),
+                    ext: self.ext.clone(),
+                    days,
+                }),
+                Err(_) => {
+                    self.status = "Podaj liczbę dni.".into();
+                    self.failed = true;
+                }
+            }
+        }
+
+        ui.add_space(18.0);
+        ui.label(emphasis("Zapisane reguły").size(16.0));
+        if self.view.rules.is_empty() {
+            empty_state(
+                ui,
+                Icon::Rules,
+                "Brak reguł",
+                "Po zapisaniu reguły pojawi się tutaj.",
+                |_| {},
+            );
+            return;
+        }
+        let mut remove = None;
+        group(ui, |ui| {
+            for (position, (ext, days)) in self.view.rules.iter().enumerate() {
+                row(ui, position > 0, |ui| {
+                    egui::Sides::new().shrink_left().height(42.0).show(
+                        ui,
+                        |ui| {
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                ui.add(egui::Label::new(emphasis(format!(".{ext}"))).truncate());
+                                ui.label(muted(if *days == 1 {
+                                    "1 dzień".into()
+                                } else {
+                                    format!("{days} dni")
+                                }));
+                            });
+                        },
+                        |ui| {
+                            if ui.button("Usuń").clicked() {
+                                remove = Some(ext.clone());
+                            }
+                            if ui.button("Edytuj").clicked() {
+                                self.editing_ext = Some(ext.clone());
+                                self.ext.clone_from(ext);
+                                self.days = days.to_string();
+                                ui.memory_mut(|memory| memory.request_focus(extension_field));
+                            }
+                        },
+                    );
+                });
+            }
+        });
+        if let Some(ext) = remove {
+            self.send(Command::RemoveRule(ext));
+        }
+    }
+
+    fn cleanup(&mut self, ui: &mut Ui) {
+        let action = if self.preview.is_some() {
+            "Odśwież podgląd"
+        } else {
+            "Pokaż podgląd"
+        };
+        let (_, refresh) = egui::Sides::new().shrink_left().height(56.0).show(
+            ui,
+            |ui| {
+                heading(
+                    ui,
+                    "Sprzątanie",
+                    "Sprawdź, które pliki spełniają reguły przechowywania.",
+                )
+            },
+            |ui| accent(ui, action, true, false).clicked(),
+        );
+        if refresh {
+            self.selection.clear();
+            self.send(Command::Preview {
+                page: 0,
+                as_of: None,
+            });
+        }
+
+        ui.add_space(18.0);
+        let Some(preview) = &self.preview else {
+            if !self.busy {
+                empty_state(
+                    ui,
+                    Icon::Trash,
+                    "Podgląd sprzątania",
+                    "Otwórz podgląd, aby przejrzeć kandydatów.",
+                    |_| {},
+                );
+            }
+            return;
+        };
+        if preview.files.is_empty() {
+            let hint = if self.view.roots.is_empty() {
+                "Dodaj katalog, aby rozpocząć."
+            } else if self.view.rules.is_empty() {
+                "Dodaj regułę przechowywania, aby wyznaczyć kandydatów."
+            } else if self.view.count == 0 {
+                "Przeskanuj katalogi, aby uzupełnić indeks."
+            } else {
+                "Po kolejnym skanie możesz ponownie sprawdzić podgląd."
+            };
+            empty_state(ui, Icon::Trash, "Brak plików do sprzątania", hint, |_| {});
+            return;
+        }
+
+        let page = preview.page;
+        let pages = (preview.count as usize).div_ceil(PAGE);
+        let page_end = (page * PAGE + preview.files.len()).min(preview.count as usize);
+        let mut target_page = None;
+        ui.label(
+            emphasis(format!(
+                "Kandydaci · {} plików · {}",
+                preview.count,
+                size(preview.bytes)
+            ))
+            .size(16.0),
+        );
+        card()
+            .inner_margin(Margin::symmetric(14, 10))
+            .show(ui, |ui| {
+                let all_on_page = preview
+                    .files
+                    .iter()
+                    .all(|file| self.selection.contains_key(&file.path));
+                let (select_page, next_page) = egui::Sides::new().shrink_left().show(
+                    ui,
+                    |ui| {
+                        ui.button(if all_on_page {
+                            "Odznacz stronę"
+                        } else {
+                            "Zaznacz stronę"
+                        })
+                        .clicked()
+                    },
+                    |ui| {
+                        let next = ui
+                            .add_enabled(page + 1 < pages, egui::Button::new("Następna"))
+                            .clicked();
+                        ui.label(muted(format!("{} / {pages}", page + 1)));
+                        let previous = ui
+                            .add_enabled(page > 0, egui::Button::new("Poprzednia"))
+                            .clicked();
+                        if next {
+                            Some(page + 1)
+                        } else if previous {
+                            Some(page - 1)
+                        } else {
+                            None
+                        }
+                    },
+                );
+                target_page = next_page;
+                if select_page {
+                    for file in &preview.files {
+                        if all_on_page {
+                            self.selection.remove(&file.path);
+                        } else {
+                            self.selection.insert(file.path.clone(), file.clone());
+                        }
+                    }
+                }
+                let summary = selection_summary(&self.selection);
+                egui::Sides::new().shrink_left().show(
+                    ui,
+                    |ui| ui.add(egui::Label::new(muted(summary)).truncate()),
+                    |ui| {
+                        if accent(ui, "Przenieś do Kosza…", !self.selection.is_empty(), true)
+                            .clicked()
+                        {
+                            self.confirming = true;
+                        }
+                    },
+                );
+            });
+
+        let list_height = (ui.available_height() - 26.0).max(64.0);
+        group(ui, |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt(("cleanup-files", page))
+                .max_height(list_height)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    cleanup_files(ui, &preview.files, &mut self.selection)
+                });
+        });
+        ui.label(
+            muted(format!(
+                "Pliki {}–{page_end} z {}",
+                page * PAGE + 1,
+                preview.count
+            ))
+            .size(12.0),
+        );
+        if let Some(page) = target_page {
+            self.send(Command::Preview {
+                page,
+                as_of: Some(preview.as_of),
+            });
         }
     }
 
@@ -336,40 +645,100 @@ impl Window {
         if !self.confirming {
             return;
         }
-        let Some(preview) = &self.preview else {
+        let Some(page) = self.preview.as_ref().map(|preview| preview.page) else {
             self.confirming = false;
             return;
         };
-        let mut command = None;
-        egui::Modal::new(egui::Id::new("confirm")).show(ctx, |ui| {
-            ui.heading("Przenieść pliki do Kosza?");
-            ui.label(format!("Zaznaczono {} plików.", self.selection.len()));
-            ui.horizontal(|ui| {
-                if ui.button("Anuluj").clicked() {
-                    self.confirming = false;
-                }
-                if ui.button("Przenieś do Kosza").clicked() {
-                    self.confirming = false;
-                    command = Some(Command::Recycle(
-                        preview
-                            .files
-                            .iter()
-                            .filter(|file| self.selection.contains(&file.path))
-                            .cloned()
-                            .collect(),
-                        preview.page,
-                    ));
-                }
+
+        let mut recycle = false;
+        let modal = egui::Modal::new(egui::Id::new("confirm"))
+            .frame(card().inner_margin(24))
+            .show(ctx, |ui| {
+                ui.set_width(355.0);
+                theme::icon_tile(
+                    ui,
+                    Icon::Trash,
+                    48.0,
+                    egui::Color32::from_rgb(252, 228, 227),
+                    DANGER,
+                );
+                ui.label(emphasis("Przenieść pliki do Kosza?").size(22.0));
+                ui.label(muted(selection_summary(&self.selection)));
+                ui.add_space(10.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    recycle =
+                        accent(ui, "Przenieś do Kosza", !self.selection.is_empty(), true).clicked();
+                    if ui.button("Anuluj").clicked() {
+                        self.confirming = false;
+                    }
+                });
             });
-        });
-        if let Some(command) = command {
-            self.send(command);
+        if recycle {
+            self.confirming = false;
+            let files = std::mem::take(&mut self.selection).into_values().collect();
+            self.send(Command::Recycle(files, page));
+        } else if modal.should_close() {
+            self.confirming = false;
         }
     }
-}
 
-impl eframe::App for Window {
-    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+    fn status_bar(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::bottom("status")
+            .frame(theme::strip(SURFACE, Margin::symmetric(20, 5)))
+            .show(ctx, |ui| {
+                let (headline, details) =
+                    self.status.split_once('\n').unwrap_or((&self.status, ""));
+                egui::Sides::new().height(36.0).shrink_left().show(
+                    ui,
+                    |ui| {
+                        ui.horizontal(|ui| {
+                            if self.busy {
+                                ui.add(egui::Spinner::new().color(BLUE).size(16.0));
+                            }
+                            let text = if self.failed {
+                                RichText::new(headline).color(DANGER)
+                            } else if self.status.is_empty() {
+                                muted("Gotowe")
+                            } else {
+                                muted(headline)
+                            };
+                            ui.add(egui::Label::new(text.size(13.0)).truncate())
+                                .on_hover_text(headline);
+                        });
+                    },
+                    |ui| {
+                        if self.busy {
+                            if ui
+                                .add_enabled(
+                                    !self.closing && !self.cancelled.load(Ordering::Relaxed),
+                                    egui::Button::new("Anuluj"),
+                                )
+                                .clicked()
+                            {
+                                self.cancelled.store(true, Ordering::Relaxed);
+                            }
+                        } else if self.section != Section::Folders {
+                            ui.label(
+                                muted(format!(
+                                    "Indeks · {} plików · {}",
+                                    self.view.count,
+                                    size(self.view.total_bytes)
+                                ))
+                                .size(13.0),
+                            );
+                        }
+                        if !details.is_empty() || self.failed && !headline.is_empty() {
+                            ui.menu_button("Szczegóły", |ui| {
+                                ui.set_max_width(510.0);
+                                ui.add(egui::Label::new(&self.status).wrap());
+                            });
+                        }
+                    },
+                );
+            });
+    }
+
+    fn draw(&mut self, ctx: &egui::Context) {
         self.receive();
         if self.busy && ctx.input(|input| input.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -379,36 +748,162 @@ impl eframe::App for Window {
         if self.closing && !self.busy {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
-        egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
-            if self.busy {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label(&self.status);
-                    if ui
-                        .add_enabled(
-                            !self.cancelled.load(Ordering::Relaxed),
-                            egui::Button::new("Anuluj"),
-                        )
-                        .clicked()
-                    {
-                        self.cancelled.store(true, Ordering::Relaxed);
+
+        self.header(ctx);
+        self.status_bar(ctx);
+        self.sidebar(ctx);
+        egui::CentralPanel::default()
+            .frame(theme::strip(PAPER, Margin::same(0)))
+            .show(ctx, |ui| {
+                ui.add_enabled_ui(self.db_ready && !self.busy, |ui| {
+                    let fixed_toolbar = self.section == Section::Cleanup && self.preview.is_some();
+                    let section_id = self.section as u8;
+                    let mut content = |ui: &mut Ui| {
+                        egui::Frame::new()
+                            .inner_margin(Margin::symmetric(28, 24))
+                            .show(ui, |ui| match self.section {
+                                Section::Folders => self.folders(ui),
+                                Section::Rules => self.rules(ui),
+                                Section::Cleanup => self.cleanup(ui),
+                            });
+                    };
+                    if fixed_toolbar {
+                        content(ui);
+                    } else {
+                        egui::ScrollArea::vertical()
+                            .id_salt(section_id)
+                            .auto_shrink([false, false])
+                            .show(ui, content);
                     }
                 });
-                ctx.request_repaint_after(Duration::from_millis(150));
-            } else if self.failed {
-                ui.colored_label(ui.visuals().error_fg_color, &self.status);
-            } else if !self.status.is_empty() {
-                ui.label(&self.status);
-            }
-        });
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui.add_enabled_ui(self.db_ready && !self.busy, |ui| {
-                self.configure(ui);
-                self.cleanup(ui);
             });
-        });
         self.confirm(ctx);
     }
+}
+
+impl eframe::App for Window {
+    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        self.draw(ctx);
+    }
+}
+
+fn heading(ui: &mut Ui, title: &str, description: &str) {
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 5.0;
+        ui.label(emphasis(title).size(31.0));
+        ui.label(muted(description).size(14.0));
+    });
+}
+
+fn metrics(ui: &mut Ui, items: [(&str, String); 3]) {
+    ui.columns(items.len(), |columns| {
+        for (ui, (label, value)) in columns.iter_mut().zip(items) {
+            card().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 4.0;
+                ui.label(emphasis(value).size(24.0));
+                ui.label(muted(label).size(13.0));
+            });
+        }
+    });
+}
+
+fn group(ui: &mut Ui, contents: impl FnOnce(&mut Ui)) {
+    card().inner_margin(0).show(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        ui.set_width(ui.available_width());
+        contents(ui);
+    });
+}
+
+fn row(ui: &mut Ui, separator: bool, contents: impl FnOnce(&mut Ui)) {
+    if separator {
+        ui.add(egui::Separator::default().spacing(1.0));
+    }
+    egui::Frame::new()
+        .inner_margin(Margin::symmetric(14, 8))
+        .show(ui, contents);
+}
+
+fn empty_state(ui: &mut Ui, icon: Icon, title: &str, note: &str, action: impl FnOnce(&mut Ui)) {
+    card().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.vertical_centered(|ui| {
+            ui.add_space(19.0);
+            theme::icon_tile(ui, icon, 56.0, BLUE_WASH, BLUE);
+            ui.add_space(3.0);
+            ui.label(emphasis(title).size(20.0));
+            ui.label(muted(note).size(14.0));
+            ui.add_space(7.0);
+            action(ui);
+            ui.add_space(14.0);
+        });
+    });
+}
+
+fn file_name(path: &str) -> &str {
+    Path::new(path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(path)
+}
+
+fn file_label(ui: &mut Ui, path: &str) {
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 2.0;
+        let name = file_name(path);
+        ui.add(egui::Label::new(emphasis(name)).truncate())
+            .on_hover_text(path);
+        if name != path {
+            ui.add(egui::Label::new(muted(path).size(12.0)).truncate())
+                .on_hover_text(path);
+        }
+    });
+}
+
+fn cleanup_files(ui: &mut Ui, files: &[File], selection: &mut BTreeMap<String, File>) {
+    for (position, file) in files.iter().enumerate() {
+        ui.push_id(&file.path, |ui| {
+            row(ui, position > 0, |ui| {
+                egui::Sides::new()
+                    .shrink_left()
+                    .truncate()
+                    .height(38.0)
+                    .show(
+                        ui,
+                        |ui| {
+                            let path = display_path(&file.path);
+                            let mut selected = selection.contains_key(&file.path);
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 1.0;
+                                ui.spacing_mut().interact_size.y = 22.0;
+                                let label = emphasis(file_name(path));
+                                if theme::checkbox(ui, &mut selected, label)
+                                    .on_hover_text(path)
+                                    .changed()
+                                {
+                                    if selected {
+                                        selection.insert(file.path.clone(), file.clone());
+                                    } else {
+                                        selection.remove(&file.path);
+                                    }
+                                }
+                                ui.add(egui::Label::new(muted(path).size(12.0)).truncate())
+                                    .on_hover_text(path);
+                            });
+                        },
+                        |ui| ui.label(muted(size(file.size))),
+                    );
+            });
+        });
+    }
+}
+
+fn selection_summary(selection: &BTreeMap<String, File>) -> String {
+    let bytes = selection
+        .values()
+        .fold(0_i64, |total, file| total.saturating_add(file.size));
+    format!("Zaznaczono {} · {}", selection.len(), size(bytes))
 }
 
 fn size(bytes: i64) -> String {
@@ -423,5 +918,124 @@ fn size(bytes: i64) -> String {
         format!("{bytes} B")
     } else {
         format!("{amount:.1} {}", UNITS[unit])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Event as Input, FullOutput, Pos2, RawInput, Rect, Shape, vec2};
+    use rusqlite::{Connection, params};
+    use std::{fs, time::Duration};
+
+    fn render(window: &mut Window, ctx: &egui::Context, events: Vec<Input>) -> FullOutput {
+        ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(790.0, 560.0))),
+                events,
+                ..RawInput::default()
+            },
+            |ctx| window.draw(ctx),
+        )
+    }
+
+    fn label_rect(output: &FullOutput, label: &str) -> Rect {
+        fn find(shape: &Shape, label: &str) -> Option<Rect> {
+            match shape {
+                Shape::Text(text) if text.galley.text() == label => {
+                    Some(Rect::from_min_size(text.pos, text.galley.size()))
+                }
+                Shape::Vec(shapes) => shapes.iter().find_map(|shape| find(shape, label)),
+                _ => None,
+            }
+        }
+
+        output
+            .shapes
+            .iter()
+            .find_map(|shape| find(&shape.shape, label))
+            .unwrap_or_else(|| panic!("Brak widocznej kontrolki: {label}"))
+    }
+
+    fn click(window: &mut Window, ctx: &egui::Context, output: &FullOutput, label: &str) {
+        let pos = label_rect(output, label).center();
+        let mut events = vec![Input::PointerMoved(pos)];
+        for pressed in [true, false] {
+            events.push(Input::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+        render(window, ctx, events);
+    }
+
+    fn receive_reply(window: &mut Window) -> Result<()> {
+        window.receive_event(window.events.recv_timeout(Duration::from_secs(3))?);
+        assert!(!window.busy && !window.failed, "{}", window.status);
+        Ok(())
+    }
+
+    #[test]
+    fn cleanup_preserves_selection_across_pages_and_shows_total_in_confirmation() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let data = temp.path().join("db");
+        let folder = temp.path().join("root");
+        fs::create_dir(&folder)?;
+        let index = Index::open(data.clone())?;
+        index.add_root(&folder)?;
+        index.set_rule("log", 7)?;
+        let root = index.view()?.roots.remove(0);
+        drop(index);
+
+        let db = Connection::open(data.join("porzadnik.sqlite3"))?;
+        for number in 0..=PAGE {
+            db.execute(
+                "INSERT INTO files(path, root, size, modified, created, ext, scan, file_id)
+                 VALUES (?1, ?2, 1, 0, '0', 'log', 1, X'01')",
+                params![format!("{root}\\{number:03}.log"), root],
+            )?;
+        }
+        drop(db);
+
+        let ctx = egui::Context::default();
+        let mut window = Window::new(ctx.clone(), data);
+        receive_reply(&mut window)?;
+        let folders = render(&mut window, &ctx, vec![]);
+        assert!(label_rect(&folders, "Dodaj katalog…").max.x < 790.0);
+        window.section = Section::Rules;
+        let rules = render(&mut window, &ctx, vec![]);
+        assert!(label_rect(&rules, "Zapisz regułę").max.x < 790.0);
+        window.section = Section::Cleanup;
+        window.send(Command::Preview {
+            page: 0,
+            as_of: None,
+        });
+        receive_reply(&mut window)?;
+        let as_of = window.preview.as_ref().unwrap().as_of;
+        let first = render(&mut window, &ctx, vec![]);
+        assert!(label_rect(&first, "Przenieś do Kosza…").max.x < 790.0);
+        click(&mut window, &ctx, &first, "Zaznacz stronę");
+        assert_eq!(window.selection.len(), PAGE);
+
+        let first = render(&mut window, &ctx, vec![]);
+        click(&mut window, &ctx, &first, "Następna");
+        receive_reply(&mut window)?;
+        assert_eq!(window.preview.as_ref().unwrap().page, 1);
+        assert_eq!(window.preview.as_ref().unwrap().as_of, as_of);
+        assert_eq!(window.selection.len(), PAGE);
+        let second = render(&mut window, &ctx, vec![]);
+        click(&mut window, &ctx, &second, "Zaznacz stronę");
+        assert_eq!(window.selection.len(), PAGE + 1);
+
+        let second = render(&mut window, &ctx, vec![]);
+        click(&mut window, &ctx, &second, "Przenieś do Kosza…");
+        assert!(window.confirming);
+        let confirmation = render(&mut window, &ctx, vec![]);
+        let summary = format!("Zaznaczono {} · {} B", PAGE + 1, PAGE + 1);
+        assert!(label_rect(&confirmation, &summary).max.y < 560.0);
+        drop(window);
+        Ok(())
     }
 }

@@ -5,9 +5,13 @@ Okienkowy program w Rust dla Windows. SQLite zapisuje listę katalogów, reguły
 ## Użycie
 
 1. Dodaj katalogi przyciskiem **Dodaj katalog…**. Skan obejmuje pliki bezpośrednio w każdym wybranym katalogu. Podkatalog możesz dodać osobno.
-2. Ustaw czas przechowywania w dniach, np. 7 dla `.tmp` i 30 dla `.log`. Termin liczy się od ostatniej modyfikacji.
+2. W widoku **Reguły** ustaw czas przechowywania w dniach, np. 7 dla `.tmp` i 30 dla `.log`. Termin liczy się od ostatniej modyfikacji.
 3. Kliknij **Skanuj katalogi**. Program obserwuje aktywność przez Windows ETW. Plik zostaje zapisany najwcześniej po 10 sekundach od ostatniej zaobserwowanej aktywności, z dodatkowym marginesem na dostarczenie zdarzeń. Pliki, które pozostają zajęte, można ponownie sprawdzić w kolejnym skanie.
-4. Otwórz **Podgląd sprzątania**, zaznacz pliki i potwierdź przeniesienie do Kosza. Program przed operacją ponownie sprawdza aktualny stan, regułę i aktywność.
+4. Otwórz widok **Sprzątanie**, zaznacz pliki i potwierdź przeniesienie do Kosza. Zaznaczenie pozostaje aktywne po zmianie strony, a podgląd pokazuje łączny rozmiar wybranych plików. Program przed operacją ponownie sprawdza aktualny stan, regułę i aktywność.
+
+Przed przekazaniem pliku do Kosza Porządnik przenosi go przez otwarty uchwyt do podkatalogu `.porzadnik-…` w katalogu źródłowym. Oryginalna nazwa pliku jest zachowana. Po przywróceniu z Kosza przenieś plik z tego podkatalogu o jeden poziom wyżej. Jeśli Windows podczas przywracania zgłosi brak podkatalogu, utwórz go według ścieżki pokazanej we właściwościach pliku w Koszu. Po przerwaniu działania programu plik może pozostać w tym podkatalogu. W razie błędu przenoszenia program próbuje przywrócić plik na pierwotną ścieżkę bez nadpisywania pliku, który już się tam znajduje.
+
+Po aktualizacji uruchom skan przed sprzątaniem. Wpisy ze starszej wersji pozostają w bazie, a w podglądzie pojawią się po potwierdzeniu identyfikatora pliku w nowym skanie. Gdy skan zostanie anulowany lub sesja ETW zgłosi problem przed zapisaniem wyników, baza zachowuje poprzedni indeks. Raport skanu pokazuje przykładowe powody pominięcia plików.
 
 Obserwacja ETW wymaga lokalnych ścieżek z literą dysku i uprawnień do śledzenia Windows. Jeśli Windows odmówi dostępu, uruchom program z konta z odpowiednimi uprawnieniami, np. jako administrator. Przy starcie sesji aplikacja sprawdza odbiór zdarzenia odczytu. Przerwanie sesji lub zgłoszona utrata zdarzeń zatrzymuje skan. ETW działa w trakcie skanowania i przenoszenia do Kosza. Odczyty sprzed rozpoczęcia obserwacji, operacje przypisane do innej ścieżki tego samego pliku i jeszcze niedostarczone zdarzenia mogą być niewidoczne.
 
@@ -20,8 +24,8 @@ New-Item -ItemType Directory -Force dist | Out-Null
 Copy-Item target/release/porzadnik.exe dist/porzadnik.exe
 ```
 
-Test integracyjny ETW uruchom z odpowiednimi uprawnieniami i na lokalnym dysku.
+Testy integracyjne uruchom z odpowiednimi uprawnieniami i na lokalnym dysku z działającym Koszem. Drugi test przenosi do Kosza wyłącznie utworzony przez siebie plik i sprawdza jego odzyskanie.
 
 ```powershell
-cargo test --locked windows_etw_reads_from_another_process -- --ignored --nocapture
+cargo test --locked -- --ignored --nocapture --test-threads=1
 ```

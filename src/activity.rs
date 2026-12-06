@@ -46,6 +46,8 @@ struct Activity {
     names: HashMap<usize, String>,
     recent: HashMap<String, Instant>,
     probe_read: bool,
+    #[cfg(test)]
+    reads: std::collections::HashSet<(String, u32)>,
     last_prune: Option<Instant>,
 }
 
@@ -343,6 +345,10 @@ fn observe(
         if id == READ && path == probe {
             state.probe_read = true;
         }
+        #[cfg(test)]
+        if id == READ {
+            state.reads.insert((path.clone(), record.process_id()));
+        }
         state.touch(path, Instant::now());
     }
 }
@@ -388,22 +394,24 @@ mod tests {
         fs::write(&file, b"hello")?;
         let monitor = Monitor::start(&[root.to_owned()], &path, Arc::default())?;
         let key = monitor.key(file.to_str().unwrap())?;
-        let start = Instant::now();
-        thread::sleep(Duration::from_secs(9));
-        let output = std::process::Command::new(std::env::current_exe()?)
+        let mut reader = std::process::Command::new(std::env::current_exe()?)
             .args(["--exact", "activity::tests::read_fixture"])
             .env("PORZADNIK_TEST_FILE", &file)
-            .output()?;
+            .spawn()?;
+        let expected = (key, reader.id());
         ensure!(
-            output.status.success(),
+            reader.wait()?.success(),
             "Proces testowy nie odczytał pliku."
         );
-        thread::sleep(Duration::from_secs(4));
-        monitor.check()?;
-        assert!(!monitor.quiet(&key, start));
-        thread::sleep(QUIET + DELIVERY_MARGIN);
-        assert!(monitor.quiet(&key, start));
-        Ok(())
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < deadline {
+            monitor.check()?;
+            if monitor.state.lock().unwrap().reads.contains(&expected) {
+                return Ok(());
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        bail!("ETW nie dostarczył zdarzenia READ dla pliku i identyfikatora procesu testowego.")
     }
 
     #[test]

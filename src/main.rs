@@ -14,8 +14,8 @@ fn main() -> eframe::Result<()> {
         .join("Porzadnik");
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([850.0, 675.0])
-            .with_min_inner_size([650.0, 550.0]),
+            .with_inner_size([1020.0, 690.0])
+            .with_min_inner_size([790.0, 560.0]),
         ..Default::default()
     };
     eframe::run_native(

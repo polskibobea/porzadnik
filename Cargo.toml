@@ -9,8 +9,6 @@ eframe = { version = "0.33", default-features = false, features = ["default_font
 rusqlite = { version = "0.37", features = ["bundled"] }
 ferrisetw = "1.2"
 rfd = { version = "0.15", default-features = false }
+tempfile = "3"
 trash = "5"
 windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_System_Diagnostics_Etw", "Win32_Foundation"] }
-
-[dev-dependencies]
-tempfile = "3"
