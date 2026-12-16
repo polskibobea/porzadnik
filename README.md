@@ -4,6 +4,8 @@ Okienkowy program w Rust dla Windows. SQLite zapisuje listę katalogów, reguły
 
 ## Użycie
 
+Interfejs automatycznie dopasowuje jasny lub ciemny motyw do ustawienia aplikacji w Windows, także po zmianie ustawienia przy otwartym Porządniku.
+
 1. Dodaj katalogi przyciskiem **Dodaj katalog…**. Skan obejmuje pliki bezpośrednio w każdym wybranym katalogu. Podkatalog możesz dodać osobno.
 2. W widoku **Reguły** ustaw czas przechowywania w dniach, np. 7 dla `.tmp` i 30 dla `.log`. Termin liczy się od ostatniej modyfikacji.
 3. Kliknij **Skanuj katalogi**. Program obserwuje aktywność przez Windows ETW. Plik zostaje zapisany najwcześniej po 10 sekundach od ostatniej zaobserwowanej aktywności, z dodatkowym marginesem na dostarczenie zdarzeń. Pliki, które pozostają zajęte, można ponownie sprawdzić w kolejnym skanie.

@@ -72,7 +72,7 @@ impl Categorization {
             return None;
         }
         let mut command = None;
-        card().show(ui, |ui| {
+        card(ui.ctx()).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label("Folder źródłowy");
             egui::ComboBox::from_id_salt("move-rule-source")
@@ -220,7 +220,7 @@ impl Categorization {
         if preview.candidates.is_empty() {
             empty_state(
                 ui,
-                Icon::Folder,
+                Icon::Categorize,
                 "Brak plików do przeniesienia",
                 "Dodaj regułę w sekcji Reguły → Kategoryzowanie i przeskanuj katalogi.",
                 |_| {},
@@ -232,7 +232,7 @@ impl Categorization {
         let page = preview.page;
         let pages = preview.count.div_ceil(PAGE);
         ui.label(emphasis(format!("Dopasowane pliki · {}", preview.count)).size(16.0));
-        card().show(ui, |ui| {
+        card(ui.ctx()).show(ui, |ui| {
             egui::Sides::new().shrink_left().show(
                 ui,
                 |ui| {
@@ -312,9 +312,17 @@ impl Categorization {
         let page = self.preview.as_ref()?.page;
         let mut confirmed = false;
         let modal = egui::Modal::new(egui::Id::new("confirm-categorization"))
-            .frame(card().inner_margin(24))
+            .frame(card(ctx).corner_radius(18).inner_margin(24))
             .show(ctx, |ui| {
                 ui.set_width(355.0);
+                let colors = theme::palette(ctx);
+                theme::icon_tile(
+                    ui,
+                    Icon::Categorize,
+                    48.0,
+                    colors.accent_tint,
+                    colors.accent,
+                );
                 ui.label(emphasis("Przenieść zaznaczone pliki?").size(22.0));
                 ui.label(muted(selection_summary(&self.selected)));
                 ui.add_space(10.0);

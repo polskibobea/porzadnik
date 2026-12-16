@@ -17,9 +17,7 @@ use std::{
     },
     thread,
 };
-use theme::{
-    BLUE, BLUE_WASH, DANGER, Icon, PAPER, SIDEBAR, SURFACE, accent, card, emphasis, muted,
-};
+use theme::{Icon, accent, card, emphasis, muted, palette};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Section {
@@ -34,7 +32,7 @@ impl Section {
         (Self::Folders, "Katalogi", Icon::Folder),
         (Self::Rules, "Reguły", Icon::Rules),
         (Self::Cleanup, "Sprzątanie", Icon::Trash),
-        (Self::Categorization, "Kategoryzowanie", Icon::Folder),
+        (Self::Categorization, "Kategoryzowanie", Icon::Categorize),
     ];
 }
 
@@ -308,15 +306,15 @@ impl Window {
     }
 
     fn header(&mut self, ctx: &egui::Context) {
+        let colors = palette(ctx);
         egui::TopBottomPanel::top("header")
-            .frame(theme::strip(SURFACE, Margin::symmetric(20, 10)))
+            .frame(theme::chrome(ctx, Margin::symmetric(18, 8)))
             .show(ctx, |ui| {
                 egui::Sides::new().height(38.0).show(
                     ui,
                     |ui| {
-                        theme::icon_tile(ui, Icon::Folder, 38.0, BLUE, egui::Color32::WHITE);
-                        ui.add_space(3.0);
-                        ui.label(emphasis("Porządnik").size(21.0));
+                        theme::icon_tile(ui, Icon::Folder, 34.0, colors.accent_tint, colors.accent);
+                        ui.label(emphasis("Porządnik").size(18.0));
                     },
                     |ui| {
                         if accent(
@@ -336,10 +334,11 @@ impl Window {
 
     fn sidebar(&mut self, ctx: &egui::Context) {
         egui::SidePanel::left("sidebar")
-            .exact_width(208.0)
+            .exact_width(206.0)
             .resizable(false)
-            .frame(theme::strip(SIDEBAR, Margin::symmetric(12, 24)))
+            .frame(theme::chrome(ctx, Margin::symmetric(10, 14)))
             .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
                 for (section, label, icon) in Section::ITEMS {
                     if theme::navigation(ui, label, icon, self.section == section).clicked()
                         && section != self.section
@@ -368,6 +367,7 @@ impl Window {
     }
 
     fn folders(&mut self, ui: &mut Ui) {
+        let colors = palette(ui.ctx());
         let has_folders = !self.view.roots.is_empty();
         let (_, add_from_header) = egui::Sides::new().shrink_left().height(56.0).show(
             ui,
@@ -384,9 +384,9 @@ impl Window {
         metrics(
             ui,
             [
-                ("Katalogi", self.view.roots.len().to_string()),
-                ("Pliki w indeksie", self.view.count.to_string()),
-                ("Rozmiar plików", size(self.view.total_bytes)),
+                (Icon::Folder, "Katalogi", self.view.roots.len().to_string()),
+                (Icon::Files, "Pliki w indeksie", self.view.count.to_string()),
+                (Icon::Storage, "Rozmiar plików", size(self.view.total_bytes)),
             ],
         );
         ui.add_space(18.0);
@@ -403,7 +403,13 @@ impl Window {
                             |ui| {
                                 let path = display_path(root);
                                 ui.horizontal(|ui| {
-                                    theme::icon_tile(ui, Icon::Folder, 34.0, BLUE_WASH, BLUE);
+                                    theme::icon_tile(
+                                        ui,
+                                        Icon::Folder,
+                                        34.0,
+                                        colors.accent_tint,
+                                        colors.accent,
+                                    );
                                     file_label(ui, path);
                                 });
                             },
@@ -464,7 +470,7 @@ impl Window {
         let extension_field = ui.make_persistent_id("rule-extension");
         let mut save = false;
         let mut cancel = false;
-        card().show(ui, |ui| {
+        card(ui.ctx()).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(emphasis("Dodaj lub edytuj regułę").size(16.0));
             ui.add_space(6.0);
@@ -631,7 +637,7 @@ impl Window {
             ))
             .size(16.0),
         );
-        card()
+        card(ui.ctx())
             .inner_margin(Margin::symmetric(14, 10))
             .show(ui, |ui| {
                 let all_on_page = preview
@@ -725,17 +731,12 @@ impl Window {
         };
 
         let mut recycle = false;
+        let colors = palette(ctx);
         let modal = egui::Modal::new(egui::Id::new("confirm"))
-            .frame(card().inner_margin(24))
+            .frame(card(ctx).corner_radius(18).inner_margin(24))
             .show(ctx, |ui| {
                 ui.set_width(355.0);
-                theme::icon_tile(
-                    ui,
-                    Icon::Trash,
-                    48.0,
-                    egui::Color32::from_rgb(252, 228, 227),
-                    DANGER,
-                );
+                theme::icon_tile(ui, Icon::Trash, 48.0, colors.danger_tint, colors.danger);
                 ui.label(emphasis("Przenieść pliki do Kosza?").size(22.0));
                 ui.label(muted(selection_summary(&self.selection)));
                 ui.add_space(10.0);
@@ -757,8 +758,9 @@ impl Window {
     }
 
     fn status_bar(&mut self, ctx: &egui::Context) {
+        let colors = palette(ctx);
         egui::TopBottomPanel::bottom("status")
-            .frame(theme::strip(SURFACE, Margin::symmetric(20, 5)))
+            .frame(theme::chrome(ctx, Margin::symmetric(18, 4)))
             .show(ctx, |ui| {
                 let (headline, details) =
                     self.status.split_once('\n').unwrap_or((&self.status, ""));
@@ -767,10 +769,10 @@ impl Window {
                     |ui| {
                         ui.horizontal(|ui| {
                             if self.busy {
-                                ui.add(egui::Spinner::new().color(BLUE).size(16.0));
+                                ui.add(egui::Spinner::new().color(colors.accent).size(16.0));
                             }
                             let text = if self.failed {
-                                RichText::new(headline).color(DANGER)
+                                RichText::new(headline).color(colors.danger)
                             } else if self.status.is_empty() {
                                 muted("Gotowe")
                             } else {
@@ -827,7 +829,7 @@ impl Window {
         self.status_bar(ctx);
         self.sidebar(ctx);
         egui::CentralPanel::default()
-            .frame(theme::strip(PAPER, Margin::same(0)))
+            .frame(egui::Frame::new().fill(palette(ctx).background))
             .show(ctx, |ui| {
                 ui.add_enabled_ui(self.db_ready && !self.busy, |ui| {
                     let fixed_toolbar = self.section == Section::Cleanup && self.preview.is_some()
@@ -878,21 +880,25 @@ fn heading(ui: &mut Ui, title: &str, description: &str) {
     });
 }
 
-fn metrics(ui: &mut Ui, items: [(&str, String); 3]) {
+fn metrics(ui: &mut Ui, items: [(Icon, &str, String); 3]) {
+    let colors = palette(ui.ctx());
     ui.columns(items.len(), |columns| {
-        for (ui, (label, value)) in columns.iter_mut().zip(items) {
-            card().show(ui, |ui| {
+        for (ui, (icon, label, value)) in columns.iter_mut().zip(items) {
+            card(ui.ctx()).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.spacing_mut().item_spacing.y = 4.0;
+                ui.horizontal(|ui| {
+                    theme::icon_tile(ui, icon, 26.0, colors.accent_tint, colors.accent);
+                    ui.label(muted(label).size(13.0));
+                });
                 ui.label(emphasis(value).size(24.0));
-                ui.label(muted(label).size(13.0));
             });
         }
     });
 }
 
 fn group(ui: &mut Ui, contents: impl FnOnce(&mut Ui)) {
-    card().inner_margin(0).show(ui, |ui| {
+    card(ui.ctx()).inner_margin(0).show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         ui.set_width(ui.available_width());
         contents(ui);
@@ -909,11 +915,12 @@ fn row(ui: &mut Ui, separator: bool, contents: impl FnOnce(&mut Ui)) {
 }
 
 fn empty_state(ui: &mut Ui, icon: Icon, title: &str, note: &str, action: impl FnOnce(&mut Ui)) {
-    card().show(ui, |ui| {
+    let colors = palette(ui.ctx());
+    card(ui.ctx()).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.vertical_centered(|ui| {
             ui.add_space(19.0);
-            theme::icon_tile(ui, icon, 56.0, BLUE_WASH, BLUE);
+            theme::icon_tile(ui, icon, 56.0, colors.accent_tint, colors.accent);
             ui.add_space(3.0);
             ui.label(emphasis(title).size(20.0));
             ui.label(muted(note).size(14.0));
@@ -1057,6 +1064,52 @@ mod tests {
     fn receive_reply(window: &mut Window) -> Result<()> {
         window.receive_event(window.events.recv_timeout(Duration::from_secs(3))?);
         assert!(!window.busy && !window.failed, "{}", window.status);
+        Ok(())
+    }
+
+    #[test]
+    fn open_window_follows_system_theme_changes() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let ctx = egui::Context::default();
+        let mut window = Window::new(ctx.clone(), temp.path().to_path_buf());
+        receive_reply(&mut window)?;
+
+        fn has_fill(shape: &Shape, fill: egui::Color32) -> bool {
+            match shape {
+                Shape::Rect(rect) => rect.fill == fill,
+                Shape::Vec(shapes) => shapes.iter().any(|shape| has_fill(shape, fill)),
+                _ => false,
+            }
+        }
+
+        for system_theme in [None, Some(egui::Theme::Dark), Some(egui::Theme::Light)] {
+            let expected = system_theme.unwrap_or(egui::Theme::Light);
+            let output = ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(790.0, 560.0))),
+                    system_theme,
+                    ..RawInput::default()
+                },
+                |ctx| window.draw(ctx),
+            );
+            assert_eq!(ctx.theme(), expected);
+            assert_eq!(ctx.style().visuals.dark_mode, expected == egui::Theme::Dark);
+            let colors = palette(&ctx);
+            for fill in [
+                colors.background,
+                colors.sidebar,
+                colors.accent_tint,
+                card(&ctx).fill,
+            ] {
+                assert!(
+                    output
+                        .shapes
+                        .iter()
+                        .any(|shape| has_fill(&shape.shape, fill))
+                );
+            }
+            assert!(label_rect(&output, "Dodaj katalog…").bottom() <= 560.0);
+        }
         Ok(())
     }
 
